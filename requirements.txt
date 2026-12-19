@@ -1,0 +1,5 @@
+# Runtime deps for server.py / demo.py — pinned for pip-audit in CI.
+# Build-time dep (pybind11) is installed by build.sh / Dockerfile.secure.
+fastapi==0.115.12
+uvicorn==0.34.2
+pydantic==2.11.7
