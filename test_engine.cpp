@@ -23,7 +23,7 @@ using Clock = std::chrono::steady_clock;
 static int failures = 0;
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
-        if (cond) {                                                         \
+        if (cond) {                                                        \
             std::printf("  [PASS] %s\n", msg);                             \
         } else {                                                           \
             std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__);\
