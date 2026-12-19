@@ -1,0 +1,26 @@
+# Binaries and compiled shared objects
+*.so
+*.dylib
+*.o
+*.a
+*.whl
+__pycache__/
+*.py[cod]
+test_engine
+test_engine_asan
+/build/
+
+# Disk write-ahead logs & benchmark artifacts
+*.wal
+*.bin
+*.yk
+stage2_*.wal
+docker_engine.wal
+yk_demo.wal
+
+# Environment & IDE
+.DS_Store
+.vscode/
+.idea/
+venv/
+.env
