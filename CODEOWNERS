@@ -1,0 +1,19 @@
+# Ownership of critical components — YK-Spatial
+# The owner is the mandatory reviewer for changes to these paths.
+
+# The engine core: any change here alters memory safety and WAL format
+/yk_engine.hpp    @Yashas-K-Gangatkar
+
+# Service surface and container security boundary
+/server.py        @Yashas-K-Gangatkar
+/Dockerfile.secure @Yashas-K-Gangatkar
+
+# CI/CD and security policy itself
+/.github/         @Yashas-K-Gangatkar
+/SECURITY.md      @Yashas-K-Gangatkar
+/LICENSE          @Yashas-K-Gangatkar
+/build.sh         @Yashas-K-Gangatkar
+
+# Bindings and tests: engine owner reviews these too
+/bindings.cpp     @Yashas-K-Gangatkar
+/test_engine.cpp  @Yashas-K-Gangatkar
