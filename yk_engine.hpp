@@ -228,13 +228,13 @@ private:
         // crc_state is the *raw* register (pre final-xor). Re-derive by
         // undoing the final xor, run bytes, re-apply.
         uint32_t c = crc_state ^ 0xFFFFFFFFu;
-        static uint32_t* table = crc_table_ptr();
+        static const uint32_t* table = crc_table_ptr();
         for (size_t i = 0; i < len; ++i)
             c = table[(c ^ static_cast<uint8_t>(data[i])) & 0xFF] ^ (c >> 8);
         return c ^ 0xFFFFFFFFu;
     }
 
-    static uint32_t* crc_table_ptr() {
+    static const uint32_t* crc_table_ptr() {
         static uint32_t table[256];
         static bool init = [] {
             for (uint32_t i = 0; i < 256; ++i) {
