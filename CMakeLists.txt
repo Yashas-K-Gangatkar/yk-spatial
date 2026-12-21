@@ -41,3 +41,10 @@ if(Python3_FOUND)
                        "(pip install pybind11, then re-run cmake)")
     endif()
 endif()
+
+# V2 Mechanical Sympathy Native Benchmark
+add_executable(benchmark_v2_fast benchmark_v2_fast.cpp)
+target_compile_features(benchmark_v2_fast PRIVATE cxx_std_20)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|AppleClang|GNU")
+    target_compile_options(benchmark_v2_fast PRIVATE -O3 -march=native)
+endif()

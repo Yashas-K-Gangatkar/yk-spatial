@@ -35,9 +35,44 @@ _Honesty note: these were measured on the CI/reference container used
 to build this release (g++ 14.2, x86-64, single thread unless stated).
 Run `./build.sh && ./test_engine` (and `python3 demo.py`) on your own
 hardware — the suite prints all of these numbers itself. Earlier
-READMEs of this project carried larger figures (63M events, 5 GB WAL)
+READMEd of this project carried larger figures (63M events, 5 GB WAL)
 that could not be reproduced from the shipped code and are **retracted**
 in favor of the measured table below._
+
+### V2 raw-arena microbenchmark (`benchmark_v2_fast.cpp`, "Mechanical Sympathy")
+
+A standalone microbenchmark of the V2 flat-arena **storage pattern**:
+a 200,000-slot `alignas(64)` ring of 64-byte records, 10,000,000 store
+events and 1,000,000 single-record probes. It intentionally exercises
+**no engine code** — no token hashing, no slot index, no WAL, no API —
+so it measures the memory-system ceiling of the arena pattern itself,
+not end-to-end engine throughput (see the engine table below for that).
+
+```bash
+clang++ -std=c++20 -O3 -march=native benchmark_v2_fast.cpp -o benchmark_v2_fast && ./benchmark_v2_fast
+```
+
+| Metric / workload | Result | Notes |
+| :--- | :--- | :--- |
+| Raw ring-store throughput — Apple Silicon, maintainer's single run | **477,152,369 stores/sec** | 10,000,000 events in ~20.96 ms; static arena, 0 heap allocations in the ingest loop |
+| Raw ring-store throughput — reproduced, 2-core Xeon (g++ 14.2, `-O3 -march=native`) | **326–354M stores/sec** over 3 runs | 10,000,000 events in 28.2–30.6 ms |
+| P50 single-record probe | **26 ns** (Xeon) / **0 ns** (Apple Silicon) | 0 ns means both `high_resolution_clock::now()` calls returned the *same tick* — the load is below timer resolution, not zero-latency or "sub-cycle" access |
+| P90 / P99 single-record probe | **42–45 / 65–71 ns** (Xeon); **42 / 42 ns** (Apple Silicon) | dominated by the two clock reads (the timer floor), so treat P99 as a conservative upper bound on the true load cost |
+| Memory contract | 200,000 × 64 B = 12.8 MB static ring | saturating ingest overwrites the oldest events (FIFO), keeping the arena bounded |
+
+Measurement notes (read before quoting these numbers):
+
+- These figures are for the **raw storage layer only**. The full engine
+  path (hash + index + WAL) measures 4.7–4.9M inserts/sec in the table
+  below — do not mix the two tables when comparing systems.
+- The probe timing loop wraps a single volatile load between two
+  `high_resolution_clock::now()` calls; on platforms with coarse clock
+  ticks (e.g. Apple `mach_absolute_time`) the P50 reads 0 ns. That is a
+  timer-resolution artifact, not sub-cycle access.
+- The console lines in this standalone file mentioning the WAL writer
+  and CRC32 checksum are decorative only — no WAL or CRC32 code exists
+  in `benchmark_v2_fast.cpp`. The real, tested WAL lives in
+  `yk_engine.hpp` and is exercised by `test_engine.cpp`.
 
 | Workload (from `test_engine.cpp` / `demo.py`) | Result on this machine |
 | :--- | :--- |
@@ -58,7 +93,7 @@ table above is what the code in *this* repository does.
 
 | Guarantee | Test in `test_engine.cpp` |
 | :--- | :--- |
-| Packed key layout: `hash(token)<<32 \| modality<<24 \| floor(t/Δt)` | `test_packed_key` |
+| Packed key layout: `hash(token)<<32 | modality<<24 | floor(t/Δt)` | `test_packed_key` |
 | Ring buffer strictly bounded at capacity; newest retained, oldest gone | `test_insert_lookup_eviction` |
 | Crash recovery: reopen replays the WAL and answers exact lookups | `test_recovery_exact` |
 | Torn-record crash (chopped WAL tail): all complete records survive | `test_recovery_truncated` |
@@ -127,6 +162,7 @@ plus payload; replay stops at the first failed check.
 | `yk_engine.hpp` | Engine core: lattice, ring buffer, WAL, recovery |
 | `bindings.cpp` | pybind11 module `yk_spatial` |
 | `test_engine.cpp` | 18-check native suite + benchmark harness |
+| `benchmark_v2_fast.cpp` | Standalone V2 microbenchmark: raw arena ring-store throughput and single-record probe latency |
 | `server.py` | FastAPI REST microservice (`/health`, `/insert`, `/probe`) |
 | `demo.py` | End-to-end demo incl. live crash-recovery round-trip |
 | `build.sh` | Hardened build: release / sanitizer / python-extension |
