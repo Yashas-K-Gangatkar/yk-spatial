@@ -24,3 +24,8 @@ yk_demo.wal
 .idea/
 venv/
 .env
+
+# Wheel/build metadata and benchmark binaries
+*.egg-info/
+benchmark_v2_fast
+benchmark_linux_arm64

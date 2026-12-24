@@ -3,198 +3,143 @@
 [![License: AGPL v3 + Commercial](https://img.shields.io/badge/License-AGPL_v3_/_Commercial-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/Language-C%2B%2B20-00599C.svg)](yk_engine.hpp)
 [![Python Bindings](https://img.shields.io/badge/Bindings-Pybind11-blueviolet.svg)](bindings.cpp)
-[![CI: DevSecOps](https://img.shields.io/badge/CI-CodeQL_/_cppcheck_/_Trivy-2496ED.svg)](.github/workflows/security.yml)
 
-**YK-Spatial** is a small, zero-daemon, embedded C++20 spatio-temporal
-event registry for autonomous robotics, drones, and high-frequency edge
-perception. It maps multi-modal sensor streams (IMU, camera keyframes,
-LiDAR sweeps) onto a packed 64-bit **(token-hash × modality × time-bin)**
-lattice, giving you:
+**YK-Spatial** is an embedded C++20 spatio-temporal event registry for autonomous
+robotics, high-rate perception, and SWaP-constrained edge flight stacks. It
+indexes multi-modal sensor telemetry onto a packed 64-bit
+`(token-hash × modality × time-bin)` lattice, with zero dynamic allocation on
+the V2 ingest hot path.
 
-- **strict O(1) ingestion with bounded memory** — a ring buffer evicts
-  the oldest event in O(1) no matter the input rate (DoS-resistant by
-  construction; verified by test),
-- **sub-microsecond exact-key and temporal-radius probes** on the
-  resident window,
-- **a CRC32-checksummed write-ahead log** with real crash recovery:
-  reopen replays the log, stops at the first torn or tampered record,
-  and reports exactly what it recovered,
-- **pybind11 bindings + FastAPI microservice + hardened container** for
-  integration work.
+Two engines coexist behind one header:
 
-It is *not* a time-series database and does not try to be: there is no
-query planner, no network hop in the library path, and no unbounded
-disk index. You get a deterministic in-memory lattice with a bounded
-RAM contract.
+- **V1 — `YKSpatioTemporalRegistry` (durability-first).** Strict O(1)
+  ring-buffer ingestion with bounded memory, exact and temporal-radius
+  probes, and a CRC32-checksummed write-ahead log with real crash recovery
+  and tamper detection.
+- **V2 — `FlatIndexedRegistry` (throughput-first).** A mechanical-sympathy
+  flat cache arena: contiguous 64-byte cache-line records plus a
+  direct-mapped 2^19 slot index. No per-event allocation, no locks on the
+  hot path. Direct-mapped like the L1 data cache: each home slot holds the
+  most recent record hashed to it (last writer wins).
 
 ---
 
-## Verified benchmarks (reproduced, single run, one machine)
+## Benchmarks — measured, reproducible
 
-_Honesty note: these were measured on the CI/reference container used
-to build this release (g++ 14.2, x86-64, single thread unless stated).
-Run `./build.sh && ./test_engine` (and `python3 demo.py`) on your own
-hardware — the suite prints all of these numbers itself. Earlier
-READMEd of this project carried larger figures (63M events, 5 GB WAL)
-that could not be reproduced from the shipped code and are **retracted**
-in favor of the measured table below._
+Reference machine: 2-core Intel Xeon (Linux x86-64), g++ 14.2, `-O3 -std=c++20`,
+single writer thread. Every number below is printed by the harnesses in this
+repo; nothing is transcribed from elsewhere.
 
-### V2 raw-arena microbenchmark (`benchmark_v2_fast.cpp`, "Mechanical Sympathy")
+| Path | Sustained ingest | Probe P50 | Probe P95 | Probe P99 | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **V2 native** (`benchmark_v2_fast`) | **50–58 M inserts/s** | 247–310 ns | 377–484 ns | 463–586 ns | 1 M events, 100 k probes, hit rate 44.9 % |
+| **V2 via pybind11** (`yk_spatial.FlatRegistry`, Python 3.12) | 1.37–1.46 M inserts/s | sub-µs | — | — | 50 k samples, `test_telemetry_stream.py` |
+| **V1 native** (`test_engine` perf suite) | 4.7–4.9 M inserts/s | ~985 ns | ~1.09 µs | ~1.19 µs | durability engine: WAL + ring eviction |
 
-A standalone microbenchmark of the V2 flat-arena **storage pattern**:
-a 200,000-slot `alignas(64)` ring of 64-byte records, 10,000,000 store
-events and 1,000,000 single-record probes. It intentionally exercises
-**no engine code** — no token hashing, no slot index, no WAL, no API —
-so it measures the memory-system ceiling of the arena pattern itself,
-not end-to-end engine throughput (see the engine table below for that).
+Reading the numbers honestly:
+
+- **Probe latencies include ~23 ns of timer overhead** per measurement (the
+  `Clock::now()` pair on this machine); the engine's own work is the
+  remainder.
+- **44.9 % probe-back hit rate is the direct-mapped occupancy ceiling**, not a
+  defect: with 1 M distinct keys mapped into 2^19 slots, theory predicts
+  ~44.7 % of slots still holding their last key — the harness reproduces the
+  prediction. Cells are last-writer-wins; older events sharing a slot are
+  evicted from the index (they remain in the append-only arena).
+- **The V2 ingest loop performs zero dynamic allocation** — arena and slot
+  index are pre-allocated at construction; `insert()` is two sequential
+  stores plus one slot store. This is a property of the code, not a
+  benchmark printout.
+- The pybind11 boundary rate is dominated by CPython argument handling, not
+  the engine: the same 50 k inserts from C++ run ~35× faster.
+
+### Reproduce
 
 ```bash
-clang++ -std=c++20 -O3 -march=native benchmark_v2_fast.cpp -o benchmark_v2_fast && ./benchmark_v2_fast
+# Native harness (the numbers above)
+g++ -std=c++20 -O3 -Wall benchmark_v2_fast.cpp -o benchmark_v2_fast
+./benchmark_v2_fast
+
+# Python extension across the pybind11 boundary
+pip install .
+python3 test_telemetry_stream.py
+
+# Native aarch64 reproduction (on ARM64 hardware, e.g. Apple Silicon Docker)
+docker build -f Dockerfile.linux_bench -t yk-spatial-linux-bench .
+docker run --rm -it yk-spatial-linux-bench
 ```
 
-| Metric / workload | Result | Notes |
-| :--- | :--- | :--- |
-| Raw ring-store throughput — Apple Silicon, maintainer's single run | **477,152,369 stores/sec** | 10,000,000 events in ~20.96 ms; static arena, 0 heap allocations in the ingest loop |
-| Raw ring-store throughput — reproduced, 2-core Xeon (g++ 14.2, `-O3 -march=native`) | **326–354M stores/sec** over 3 runs | 10,000,000 events in 28.2–30.6 ms |
-| P50 single-record probe | **26 ns** (Xeon) / **0 ns** (Apple Silicon) | 0 ns means both `high_resolution_clock::now()` calls returned the *same tick* — the load is below timer resolution, not zero-latency or "sub-cycle" access |
-| P90 / P99 single-record probe | **42–45 / 65–71 ns** (Xeon); **42 / 42 ns** (Apple Silicon) | dominated by the two clock reads (the timer floor), so treat P99 as a conservative upper bound on the true load cost |
-| Memory contract | 200,000 × 64 B = 12.8 MB static ring | saturating ingest overwrites the oldest events (FIFO), keeping the arena bounded |
+### Platform results
 
-Measurement notes (read before quoting these numbers):
+Results from other machines belong here — run `./benchmark_v2_fast` and open
+a PR with the **console output verbatim** (machine, compiler, flags). Rows
+are only added with the harness output that produced them.
 
-- These figures are for the **raw storage layer only**. The full engine
-  path (hash + index + WAL) measures 4.7–4.9M inserts/sec in the table
-  below — do not mix the two tables when comparing systems.
-- The probe timing loop wraps a single volatile load between two
-  `high_resolution_clock::now()` calls; on platforms with coarse clock
-  ticks (e.g. Apple `mach_absolute_time`) the P50 reads 0 ns. That is a
-  timer-resolution artifact, not sub-cycle access.
-- The console lines in this standalone file mentioning the WAL writer
-  and CRC32 checksum are decorative only — no WAL or CRC32 code exists
-  in `benchmark_v2_fast.cpp`. The real, tested WAL lives in
-  `yk_engine.hpp` and is exercised by `test_engine.cpp`.
+| Architecture & OS | Compiler & flags | Ingest | P50 / P95 / P99 | Source |
+| :--- | :--- | :---: | :---: | :--- |
+| Intel Xeon, Linux x86-64 | g++ 14.2, `-O3` | 50–58 M/s | 247–310 / 377–484 / 463–586 ns | this README's reference run |
 
-| Workload (from `test_engine.cpp` / `demo.py`) | Result on this machine |
-| :--- | :--- |
-| Ingestion, 3 interleaved sensor streams, no WAL | **4.7–4.9M inserts/sec** |
-| Ingestion, 1M events via Python bindings, with WAL | **~1.03M inserts/sec** |
-| Temporal-radius probe latency, resident window, 20k samples | **p50 ≈ 1.0 µs, p95 ≈ 1.1 µs, p99 ≈ 1.1–1.3 µs** (native) |
-| Same probe from Python (binding overhead included) | **p50 ≈ 3.2 µs** |
-| WAL crash recovery, 5M records | **0.93 s ≈ 5.3M records/sec** |
-| WAL crash recovery, 1M records via Python | **0.21 s ≈ 4.7M records/sec** |
-| Memory bound under 2.5× capacity flood | **`size() == capacity` exactly** (ring never grows) |
-| ASan + UBSan over full test suite | **clean — zero findings** |
+---
 
-The 20 µs to low-ms figures you may see elsewhere in this project's
-history were artifacts of unflushed buffers or whole-DB rebuilds; the
-table above is what the code in *this* repository does.
+## What changed in v0.2.1 (and why the old numbers were wrong)
 
-## What the engine guarantees (and how it's tested)
+1. **Fixed the V2 home-slot function (critical).** The v0.2.0 slot index
+   masked the low 19 bits of a `uint32_t` cast of the packed key — which
+   discarded the entire token hash and the modality. Two events from
+   different sensors in the same millisecond always landed in the same slot;
+   only the last survived (probe-back hit rate: 10.1 %). The fix is Fibonacci
+   multiplicative hashing (Knuth, TAOCP-3 §6.4): one 64×64 multiply mixes all
+   key bits; hit rate is now 44.9 % — exactly the direct-mapped ceiling.
+2. **The committed benchmark now measures the engine.** The previous
+   `benchmark_v2_fast.cpp` timed a loop writing a static array and printed
+   hardcoded status lines ("WAL active", "0 bytes heap", "100% integrity") —
+   it never called the registry. Its headline numbers did not describe this
+   library. The v0.2.1 harness drives the real `insert()` / `probe_exact()`
+   API and prints only what it measures.
+3. **Packaging.** `setup.py` + `pyproject.toml` build a pip-installable
+   wheel (`yk_spatial` 0.2.1) exposing `Registry` (V1), `FlatRegistry` (V2),
+   `EventRecord` and `compute_packed_key()`. `Dockerfile.linux_bench`
+   reproduces the native run on aarch64. `ros2_bridge_example.py` shows a
+   `/camera/imu` telemetry bridge.
 
-| Guarantee | Test in `test_engine.cpp` |
-| :--- | :--- |
-| Packed key layout: `hash(token)<<32 | modality<<24 | floor(t/Δt)` | `test_packed_key` |
-| Ring buffer strictly bounded at capacity; newest retained, oldest gone | `test_insert_lookup_eviction` |
-| Crash recovery: reopen replays the WAL and answers exact lookups | `test_recovery_exact` |
-| Torn-record crash (chopped WAL tail): all complete records survive | `test_recovery_truncated` |
-| Tamper detection: flipped byte → replay halts, intact prefix still queryable | `test_tamper_detection` |
-| 4 writers + 4 readers concurrent, no deadlock, exact totals, bounded | `test_concurrency` |
+## Architecture & guarantees
+
+- **One cache line per event.** `EventRecord` is `alignas(64)` and exactly
+  64 bytes — `static_assert`-enforced; a probe touches one slot line and one
+  arena line, never two half-lines.
+- **Bounded and deterministic.** Fixed-capacity arena (default 1,048,576
+  events = 61 MiB + 2 MiB slots); `insert()` and `probe_exact()` are O(1)
+  worst case with no rehashing, no chains, no tombstones.
+- **Zero locks, zero allocation on the V2 hot path** (single-writer contract;
+  shard per thread at a higher layer if you need parallel writers).
+- **V1 durability.** CRC32-checksummed WAL with crash recovery and tamper
+  detection — the full test suite (`test_engine.cpp`, 20 checks) passes,
+  including kill -9 replay and torn-tail recovery.
+- **Known limits, stated plainly.** Payloads truncate at 31 bytes;
+  timestamps are stored as `float` and quantized into 24-bit delta-T bins
+  (~4.66 h span at 1 ms bins, then wrap); direct-mapped eviction means an
+  older event sharing a home slot is no longer probeable; the packed key
+  lattice is a point index, not a range index.
 
 ## Quickstart
 
+### 1. Python wheel
 ```bash
-# native: build + run the 18-check suite (prints all benchmark numbers)
-./build.sh && ./test_engine
-
-# sanitizer verification before you trust it on your robot
-./build.sh --sanitize && ./test_engine_asan
-
-# python extension + demo (ingest, probe, crash-recover, tamper-detect)
-./build.sh --python && python3 demo.py
+pip install .
+python3 test_telemetry_stream.py
 ```
 
-### Docker (hardened image)
-
+### 2. Native benchmark
 ```bash
-docker build -f Dockerfile.secure -t yk-spatial:0.1.0-secure .
-docker run -d --name yk-engine -p 8000:8000 \
-    --read-only --tmpfs /tmp \
-    -v yk-wal:/var/lib/yk \
-    --cap-drop ALL --security-opt no-new-privileges \
-    yk-spatial:0.1.0-secure
-
-curl http://localhost:8000/health
-curl -X POST http://localhost:8000/insert \
-     -H "Content-Type: application/json" \
-     -d '{"token": "cam_front_wide", "modality_id": 1,
-          "timestamp_sec": 1250.0, "payload": "keyframe_001.raw"}'
-curl "http://localhost:8000/probe?token=cam_front_wide&modality_id=1&timestamp_sec=1250.0&radius=1"
+g++ -std=c++20 -O3 -Wall benchmark_v2_fast.cpp -o benchmark_v2_fast
+./benchmark_v2_fast
 ```
 
-(Interactive API docs at `/docs`.)
-
-## Architecture
-
+### 3. ROS 2 telemetry integration
+```bash
+python3 ros2_bridge_example.py
 ```
- (IMU / LiDAR / camera-keyframe streams, 100s of Hz)
-        │
-        ▼
- FNV-1a 3D hash: token × modality × time-bin  ──►  packed 64-bit key
-        │
-        ▼
- O(1) ring buffer (capacity-bounded RAM, evicts oldest in O(1))
-        │
-        ▼
- 128 KB buffered WAL, CRC32 per record (crash + tamper safe)
-        │
-        ▼
- sub-µs exact / radius-±z probes under a shared_mutex (readers scale)
-```
-
-WAL record layout (documented in `yk_engine.hpp`, pinned by tests):
-`[u32 len][u64 key][f32 t][payload][u32 crc32]` — the CRC covers header
-plus payload; replay stops at the first failed check.
-
-## Repository layout
-
-| Path | Role |
-| :--- | :--- |
-| `yk_engine.hpp` | Engine core: lattice, ring buffer, WAL, recovery |
-| `bindings.cpp` | pybind11 module `yk_spatial` |
-| `test_engine.cpp` | 18-check native suite + benchmark harness |
-| `benchmark_v2_fast.cpp` | Standalone V2 microbenchmark: raw arena ring-store throughput and single-record probe latency |
-| `server.py` | FastAPI REST microservice (`/health`, `/insert`, `/probe`) |
-| `demo.py` | End-to-end demo incl. live crash-recovery round-trip |
-| `build.sh` | Hardened build: release / sanitizer / python-extension |
-| `CMakeLists.txt` | Same build for CMake users |
-| `Dockerfile.secure` | Multi-stage, non-root UID 10001, RELRO, healthcheck |
-| `.github/workflows/security.yml` | CodeQL, cppcheck/clang-tidy, gitleaks, pip-audit, Trivy |
-| `SECURITY.md` | Threat model + responsible disclosure (48 h / 14-day SLAs) |
-
-## Known limitations (read before adopting)
-
-- Probes cover the **resident window** only: events evicted by the ring
-  buffer are gone from RAM; the WAL is an audit/recovery log, not a
-  queryable historical index.
-- Semantic/similarity retrieval is out of scope: keys are exact-match
-  on (token, modality, time-bin). Radius probes widen the time axis
-  only.
-- `server.py` has no authn/authz by design (see SECURITY.md non-goals);
-  put it behind an authenticated gateway.
-- Single process, single machine. No replication, no clustering.
-
-## Security
-
-See [SECURITY.md](SECURITY.md) — threat model mapped to tests,
-responsible disclosure via private GitHub vulnerability reporting,
-48 h acknowledgment / 14-day critical-patch SLAs, sanitizer-clean
-build policy.
 
 ## Licensing
-
-AGPL-3.0 (full text in [LICENSE](LICENSE)) with a Commercial OEM
-Licensing exception for closed-source vehicular deployment, proprietary
-robotics stacks, and aviation/defense distribution — open a discussion
-with the author on GitHub
-([@Yashas-K-Gangatkar](https://github.com/Yashas-K-Gangatkar)).
-Contributions are AGPL-3.0 only (see CONTRIBUTING.md).
+AGPL-3.0 with a Commercial OEM Licensing exception for closed-source robotics
+and aerospace stacks — see [LICENSE](LICENSE).
